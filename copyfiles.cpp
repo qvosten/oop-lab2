@@ -1,13 +1,11 @@
 ﻿#define NOMINMAX
 
-
 #include <charconv>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
-#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -18,6 +16,7 @@
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/stream_file.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/asio/write.hpp>
 #include <windows.h>
 
@@ -34,24 +33,15 @@ using Clock = std::chrono::steady_clock;
 using WallClock = std::chrono::system_clock;
 namespace fs = std::filesystem;
 
-template<class Number>
-Number parseNumber(std::string text)
-{
-    Number value{};
-    const char* first = text.data();
-    const char* end = first + text.size();
-    if (text.size() > 1 && text[0] == '+' && text[1] >= '0' && text[1] <= '9')
-        ++first;
-    const auto [last, error] = std::from_chars(first, end, value);
-    if (error != std::errc{} || last != end)
-        throw std::invalid_argument("Invalid number: " + text);
-    return value;
-}
 
-std::size_t positiveArgument(const char* argument)
+std::size_t positiveArgument(std::string_view text)
 {
-    const auto value = parseNumber<std::size_t>(argument);
-    if (value == 0)
+    if (text.starts_with('+'))
+        text.remove_prefix(1);
+    std::size_t value = 0;
+    const char* end = text.data() + text.size();
+    auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value == 0)
         throw std::invalid_argument("Expected a positive integer");
     return value;
 }
@@ -64,14 +54,13 @@ double milliseconds(Clock::duration elapsed)
 void printTime(std::ostream& out, const char* label, WallClock::time_point time)
 {
     const auto second = std::chrono::floor<std::chrono::seconds>(time);
-    const std::time_t value = WallClock::to_time_t(second);
+    const auto fraction = std::chrono::duration_cast<std::chrono::milliseconds>(time - second);
+    const auto value = WallClock::to_time_t(second);
     std::tm localTime{};
-    if (::localtime_s(&localTime, &value) != 0)
+    if (localtime_s(&localTime, &value) != 0)
         throw std::runtime_error("Cannot convert local time");
     out << label << std::put_time(&localTime, "%Y-%m-%d %H:%M:%S")
-        << '.' << std::setfill('0') << std::setw(3)
-        << std::chrono::duration_cast<std::chrono::milliseconds>(time - second).count()
-        << std::setfill(' ') << '\n';
+        << '.' << std::setfill('0') << std::setw(3) << fraction.count() << std::setfill(' ') << '\n';
 }
 
 namespace asio = boost::asio;
@@ -182,25 +171,7 @@ public:
         for (std::size_t i = 0; i < files_.size(); ++i) {
             FileResult result{files_[i], i + 1, 0, {}, {}};
             try {
-                const auto output = prepareOutput(result.relative);
-                std::vector<char> buffer(block_);
-                std::ifstream input(source_ / result.relative, std::ios::binary);
-                if (!input)
-                    throw std::runtime_error("Cannot open source for reading");
-                std::ofstream out(output, std::ios::binary);
-                if (!out)
-                    throw std::runtime_error("Cannot open target for writing");
-
-                while (readBlock(input, buffer) != 0) {
-                    const auto count = input.gcount();
-                    out.write(buffer.data(), count);
-                    if (!out)
-                        throw std::runtime_error("Write failed");
-                    result.bytes += static_cast<std::uint64_t>(count);
-                }
-                out.close();
-                if (!out)
-                    throw std::runtime_error("Closing target after writing failed");
+                copyOneSync(result);
             } catch (const std::exception& error) {
                 result.error = errorText(error.what());
             }
@@ -210,19 +181,20 @@ public:
 
     void copyAsync(std::size_t limit)
     {
-        asio::io_context context;
+        asio::io_context context(1);
         std::size_t next = 0;
-        for (std::size_t i = 0; i < std::min(limit, files_.size()); ++i) {
-            asio::co_spawn(context, copyWorker(next), [](std::exception_ptr error) {
-                if (error)
-                    std::rethrow_exception(error);
-            });
-        }
+        const auto workers = std::min(limit, files_.size());
+        for (std::size_t i = 0; i < workers; ++i)
+            asio::co_spawn(context, copyWorker(next), workerFinished);
+
         context.run();
     }
 
     void verify()
     {
+
+        const auto chunk = std::min<std::size_t>(block_, 1024 * 1024);
+        std::vector<char> a(chunk), b(chunk);
         for (auto& result : results_) {
             if (!result.error.empty())
                 continue;
@@ -231,7 +203,6 @@ public:
                 std::ifstream target(target_ / result.relative, std::ios::binary);
                 if (!source || !target)
                     throw std::runtime_error("Cannot open file for byte comparison");
-                std::vector<char> a(block_), b(block_);
                 std::uint64_t checked = 0;
                 for (;;) {
                     const auto count = readBlock(source, a);
@@ -256,11 +227,15 @@ public:
         out << "finish  start  bytes  copy  verification  path\n";
         for (std::size_t i = 0; i < results_.size(); ++i) {
             const auto& result = results_[i];
+            std::string verification = "OK";
+            if (!result.error.empty())
+                verification = "SKIP";
+            else if (!result.verificationError.empty())
+                verification = "ERROR";
+
             out << i + 1 << ' ' << result.startOrder << ' ' << result.bytes << ' '
                 << (result.error.empty() ? "OK" : "ERROR") << ' '
-                << (!result.error.empty() ? "SKIP" : result.verificationError.empty() ? "OK" : "ERROR")
-                << ' '
-                << std::quoted(utf8(result.relative));
+                << verification << ' ' << std::quoted(utf8(result.relative));
             if (!result.error.empty() || !result.verificationError.empty()) {
                 out << " | " << (result.error.empty() ? result.verificationError : result.error);
                 ++errors;
@@ -275,6 +250,38 @@ public:
     }
 
 private:
+    static void workerFinished(std::exception_ptr error)
+    {
+        if (error)
+            std::rethrow_exception(error);
+    }
+
+    void copyOneSync(FileResult& result)
+    {
+        const auto output = prepareOutput(result.relative);
+        std::vector<char> buffer(block_);
+        std::ifstream input(source_ / result.relative, std::ios::binary);
+        if (!input)
+            throw std::runtime_error("Cannot open source for reading");
+
+        std::ofstream out(output, std::ios::binary);
+        if (!out)
+            throw std::runtime_error("Cannot open target for writing");
+
+        for (;;) {
+            auto count = readBlock(input, buffer);
+            if (count == 0)
+                break;
+            out.write(buffer.data(), count);
+            if (!out)
+                throw std::runtime_error("Write failed");
+            result.bytes += count;
+        }
+        out.close();
+        if (!out)
+            throw std::runtime_error("Closing target after writing failed");
+    }
+
     void scanDirectory(const fs::path& relative)
     {
         std::error_code error;
@@ -340,7 +347,8 @@ private:
     {
         const HANDLE handle = CreateFileW(
             path.c_str(), write ? GENERIC_WRITE : GENERIC_READ, write ? 0 : FILE_SHARE_READ,
-            nullptr, write ? CREATE_ALWAYS : OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            nullptr, write ? CREATE_ALWAYS : OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (handle == INVALID_HANDLE_VALUE)
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
                                     write ? "Opening target" : "Opening source");
@@ -357,25 +365,26 @@ private:
     {
         const auto executor = co_await asio::this_coro::executor;
         const auto output = prepareOutput(result.relative);
-        std::vector<char> buffer(block_);
         asio::stream_file input(executor), out(executor);
         openAsync(input, source_ / result.relative, false);
         openAsync(out, output, true);
 
-        for (;;) {
-            boost::system::error_code error;
-            const auto count = co_await input.async_read_some(
-                asio::buffer(buffer), asio::redirect_error(asio::use_awaitable, error));
-            if (error == asio::error::eof)
-                break;
-            if (error)
-                throw boost::system::system_error(error, "Reading block");
-            if (count == 0)
-                break;
+        const auto size = input.size();
+        out.resize(size);
+        const auto capacity = std::min<std::uint64_t>(block_, size);
+        std::vector<char> buffer(static_cast<std::size_t>(capacity));
 
+        while (result.bytes < size) {
+
+            const auto count = co_await input.async_read_some(
+                asio::buffer(buffer), asio::use_awaitable);
+            if (count == 0)
+                throw std::runtime_error("Unexpected end of file");
+
+
+            boost::system::error_code error;
             const auto written = co_await asio::async_write(
-                out, asio::buffer(buffer.data(), count),
-                asio::redirect_error(asio::use_awaitable, error));
+                out, asio::buffer(buffer.data(), count), asio::redirect_error(asio::use_awaitable, error));
             result.bytes += written;
             if (error)
                 throw boost::system::system_error(error, "Writing block");
@@ -407,16 +416,18 @@ private:
     std::vector<std::string> issues_;
 };
 
+void check(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
 int main(int argc, char* argv[])
 {
     const auto start = Clock::now();
     const auto startWall = WallClock::now();
     try {
         if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--test")) {
-            const auto check = [](bool condition, const char* message) {
-                if (!condition)
-                    throw std::runtime_error(message);
-            };
             const auto folder = fs::temp_directory_path() /
                 ("oop-copy-test-" + std::to_string(Clock::now().time_since_epoch().count()));
             check(fs::create_directory(folder), "Cannot create test folder");
@@ -520,7 +531,7 @@ int main(int argc, char* argv[])
 
         printTime(std::cout, "Start: ", startWall);
         printTime(std::cout, "End:   ", endWall);
-        std::cout << "Total ms: " << milliseconds(end - start)
+        std::cout << "Mode: " << mode << "\nTotal ms: " << milliseconds(end - start)
                   << "\nCopy ms: " << milliseconds(copyEnd - copyStart)
                   << "\nErrors: " << errors << "\nReport: " << utf8(report) << '\n';
         return errors == 0 ? 0 : 1;

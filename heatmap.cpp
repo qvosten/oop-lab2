@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <iomanip>
 #include <limits>
-#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -16,7 +15,8 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
-#include <thread>
+#include <future>
+#include <functional>
 #include <windows.h>
 #include <string_view>
 #include <vector>
@@ -55,14 +55,13 @@ double milliseconds(Clock::duration elapsed)
 void printTime(std::ostream& out, const char* label, WallClock::time_point time)
 {
     const auto second = std::chrono::floor<std::chrono::seconds>(time);
-    const std::time_t value = WallClock::to_time_t(second);
+    const auto fraction = std::chrono::duration_cast<std::chrono::milliseconds>(time - second);
+    const auto value = WallClock::to_time_t(second);
     std::tm localTime{};
-    if (::localtime_s(&localTime, &value) != 0)
+    if (localtime_s(&localTime, &value) != 0)
         throw std::runtime_error("Cannot convert local time");
     out << label << std::put_time(&localTime, "%Y-%m-%d %H:%M:%S")
-        << '.' << std::setfill('0') << std::setw(3)
-        << std::chrono::duration_cast<std::chrono::milliseconds>(time - second).count()
-        << std::setfill(' ') << '\n';
+        << '.' << std::setfill('0') << std::setw(3) << fraction.count() << std::setfill(' ') << '\n';
 }
 
 using Intensity = std::uint64_t;
@@ -95,39 +94,25 @@ public:
             width > cells_.max_size() / height)
             throw std::length_error("Map is too large");
         cells_.resize(width * height);
+        rowLocks_ = std::vector<std::mutex>(height);
     }
 
     void build(const std::vector<Source>& sources, Mode mode, std::size_t workers)
     {
         if (mode == Mode::single) {
-            addSources(sources, 0, sources.size(), mode);
+            for (const Source& source : sources)
+                addSource(source, mode);
             return;
         }
 
         workers = std::min(workers, sources.size());
-        if (workers == 0)
-            return;
-        std::vector<std::exception_ptr> errors(workers);
-        std::vector<std::jthread> threads;
-        threads.reserve(workers);
-        
-        std::size_t begin = 0;
-        for (std::size_t worker = 0; worker < workers; ++worker) {
-            const std::size_t count = sources.size() /workers+ (worker < sources.size() % workers);
-            threads.emplace_back([&, worker, begin, count] {
-                try {
-                    addSources(sources, begin, begin + count, mode);
-                } catch (...) {
-                    errors[worker] = std::current_exception();
-                }
-            });
-            begin += count;
+        std::vector<std::future<void>> tasks;
+        for (std::size_t i = 0; i < workers; ++i) {
+            tasks.push_back(std::async(std::launch::async, &HeatMap::worker, this,
+                                       std::cref(sources), mode, i, workers));
         }
-        for (auto& thread : threads)
-            thread.join();
-        for (const auto& error : errors)
-            if (error)
-                std::rethrow_exception(error);
+        for (auto& task : tasks)
+            task.get();
     }
 
     Intensity at(std::size_t x, std::size_t y) const
@@ -176,7 +161,6 @@ private:
         if (value <= maxIntensity / 255)
             return static_cast<unsigned>(255 * value / maximum);
 
-
         for (unsigned r = 255; r > 0; --r) {
             const auto threshold = (maximum / 255) * r + ((maximum % 255) * r + 254) / 255;
             if (value >= threshold)
@@ -185,49 +169,58 @@ private:
         return 0;
     }
 
-    void addToCell(Intensity& cell, Intensity amount, Mode mode)
+    void worker(const std::vector<Source>& sources, Mode mode,
+                std::size_t first, std::size_t step)
     {
-        std::unique_lock lock(mutex_, std::defer_lock);
-        if (mode == Mode::mutex)
-            lock.lock();
-
-        const Intensity old = cell;
-        if (amount > maxIntensity - old)
-            throw std::overflow_error("Cell sum exceeds uint64_t");
-        cell = old + amount;
+        for (std::size_t i = first; i < sources.size(); i += step)
+            addSource(sources[i], mode);
     }
 
-    void addSources(const std::vector<Source>& sources, std::size_t begin,
-                    std::size_t end, Mode mode)
+    void addSource(const Source& source, Mode mode)
     {
-        for (std::size_t i = begin; i < end; ++i) {
-            const auto& source = sources[i];
-            if (source.intensity == 0)
-                continue;
-            for (std::size_t y = 0; y < height_; ++y) {
-                const auto dy = distance(static_cast<std::int64_t>(y), source.y);
-                if (dy > source.radius)
-                    continue;
-                const auto remaining = source.radius - dy;
-                for (std::size_t x = 0; x < width_; ++x) {
-                    const auto dx = distance(static_cast<std::int64_t>(x), source.x);
-                    if (dx > remaining)
-                        continue;
+        if (source.intensity == 0)
+            return;
 
-                    const auto difference = remaining - dx;
-                    if (difference == maxIntensity ||
-                        source.intensity > maxIntensity / (difference + 1))
-                        throw std::overflow_error("Source contribution exceeds uint64_t");
-                    addToCell(cells_[y * width_ + x], source.intensity * (difference + 1), mode);
-                }
+        for (std::size_t y = 0; y < height_; ++y) {
+            const auto dy = distance(static_cast<std::int64_t>(y), source.y);
+            if (dy > source.radius)
+                continue;
+
+            if (mode == Mode::mutex) {
+                std::lock_guard lock(rowLocks_[y]);
+                addRow(source, y, source.radius - dy);
+            } else {
+                addRow(source, y, source.radius - dy);
             }
+        }
+    }
+
+    void addRow(const Source& source, std::size_t y, Intensity remaining)
+    {
+        for (std::size_t x = 0; x < width_; ++x) {
+            const auto dx = distance(static_cast<std::int64_t>(x), source.x);
+            if (dx > remaining)
+                continue;
+
+            const auto difference = remaining - dx;
+            if (difference == maxIntensity)
+                throw std::overflow_error("Source contribution exceeds uint64_t");
+            const auto factor = difference + 1;
+            if (source.intensity > maxIntensity / factor)
+                throw std::overflow_error("Source contribution exceeds uint64_t");
+
+            const auto contribution = source.intensity * factor;
+            Intensity& cell = cells_[y * width_ + x];
+            if (contribution > maxIntensity - cell)
+                throw std::overflow_error("Cell sum exceeds uint64_t");
+            cell += contribution;
         }
     }
 
     std::size_t width_;
     std::size_t height_;
     std::vector<Intensity> cells_;
-    std::mutex mutex_;
+    std::vector<std::mutex> rowLocks_;
 };
 
 std::vector<Source> readSources(const fs::path& path)
@@ -257,16 +250,27 @@ Mode parseMode(std::string_view value)
     throw std::invalid_argument("Mode must be single, race or mutex");
 }
 
+bool samePath(const fs::path& first, const fs::path& second)
+{
+    const auto left = fs::weakly_canonical(fs::absolute(first));
+    const auto right = fs::weakly_canonical(fs::absolute(second));
+    if (CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL)
+        return true;
+    return fs::exists(first) && fs::exists(second) && fs::equivalent(first, second);
+}
+
+void check(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
 int main(int argc, char* argv[])
 {
     const auto start = Clock::now();
     const auto startWall = WallClock::now();
     try {
         if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--test")) {
-            const auto check = [](bool condition, const char* message) {
-                if (!condition)
-                    throw std::runtime_error(message);
-            };
             const std::vector<Source> sources{{1, 1, 1, 2}, {2, 1, 1, 3}};
             const std::vector<Intensity> expected{0, 2, 3, 0, 2, 7, 8, 3, 0, 2, 3, 0};
             for (const auto mode : {Mode::single, Mode::mutex}) {
@@ -307,14 +311,9 @@ int main(int argc, char* argv[])
         const auto mode = parseMode(argv[1]);
         const auto workers = positiveArgument(argv[2]);
         HeatMap map(positiveArgument(argv[3]), positiveArgument(argv[4]));
-        const fs::path sourcesPath = fs::path(argv[5]), matrixPath = fs::path(argv[6]),
-                       ppmPath = fs::path(argv[7]);
-        const auto samePath = [](const fs::path& first, const fs::path& second) {
-            const auto left = fs::weakly_canonical(fs::absolute(first));
-            const auto right = fs::weakly_canonical(fs::absolute(second));
-            return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL
-                || (fs::exists(first) && fs::exists(second) && fs::equivalent(first, second));
-        };
+        const fs::path sourcesPath = argv[5];
+        const fs::path matrixPath = argv[6];
+        const fs::path ppmPath = argv[7];
         if (samePath(matrixPath, ppmPath) || samePath(sourcesPath, matrixPath) ||
             samePath(sourcesPath, ppmPath))
             throw std::invalid_argument("Use different paths for sources, matrix and PPM");
@@ -335,7 +334,7 @@ int main(int argc, char* argv[])
         const auto endWall = WallClock::now();
         printTime(std::cout, "Start: ", startWall);
         printTime(std::cout, "End:   ", endWall);
-        std::cout << "Total ms: " << milliseconds(end - start)
+        std::cout << "Mode: " << argv[1] << "\nTotal ms: " << milliseconds(end - start)
                   << "\nCalculation ms: " << milliseconds(calculationEnd - calculationStart)
                   << "\nSources: " << sources.size() << "\nWorkers: "
                   << (mode == Mode::single ? 1 : std::min(workers, sources.size()))
